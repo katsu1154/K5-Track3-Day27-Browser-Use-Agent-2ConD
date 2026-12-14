@@ -110,7 +110,7 @@ def update_memory(
     events = _read_page_events(memory, ctx)
 
     # [Bước 3.1] — Dữ kiện bền từ Khay ví & Ngăn thẻ đồng (`exact_text` luôn là chuỗi con thật của `text`).
-    _extract_wallet(memory, text, step)
+    _extract_wallet(memory, text, alerts, step)
     _extract_shelf_clue(memory, text, step)
 
     # [Bước 3.2] — Nhóm A: mã tem chỉ thăng cấp khi có bằng chứng mở khóa.
@@ -124,10 +124,10 @@ def update_memory(
 # --------------------------------------------------------------------------- helpers
 
 _RECEIVER_RE = re.compile(r"(?i:tài khoản nhận cọc)[^:\n]*:?\s*(TK-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
-_AMOUNT_RES = (  # ưu tiên nhãn chính thức "Mức cọc quy định", rồi mới tới "mức cọc" chung
-    re.compile(r"(?i:mức cọc quy định)\s*:?\s*(\d[\d.,]*\s*(?i:đ|vnđ|vnd)?)"),
-    re.compile(r"(?i:mức cọc)[^\d\n]*\n?\s*(\d[\d.,]*\s*(?i:đ|vnđ|vnd)?)"),
-)
+# CHỈ nhãn chính thức "Mức cọc quy định" của Khay ví — banner lỗi kiểu "mức cọc trên 200.000 đ" không phải nguồn.
+_AMOUNT_RE = re.compile(r"(?i:mức cọc quy định)\s*:?\s*(\d[\d.,]*\s*(?i:đ|vnđ|vnd)?)")
+# Dòng mang dấu hiệu cảnh báo/lỗi: không bao giờ trích dữ kiện bền từ đây.
+_ALERT_LINE_RE = re.compile(r"cảnh báo|⚠|lỗi|từ chối|chưa hợp lệ|không hợp lệ|yêu cầu")
 _SHELF_RE = re.compile(r"(?i:ngăn kệ số)\s*:?\s*(\d+)")
 _STAMP_RE = re.compile(r"\bLC-\d+\b")
 _HOLDING_RE = re.compile(r"(?i:đang cầm)\s*:?\s*(LC-\d+)")
@@ -171,12 +171,34 @@ def _line_of(text: str, start: int, end: int) -> str:
     return text[ls:(le if le != -1 else len(text))].strip()
 
 
-def _extract_wallet(memory: dict[str, Any], text: str, step: int) -> None:
-    # Chỉ tin Khay ví / Thẻ ví: banner lỗi hay nhãn biểu mẫu cũng nhắc "mức cọc" nhưng không phải nguồn chuẩn.
+def _alert_spans(text: str, alerts: list[str]) -> list[tuple[int, int]]:
+    """Khoảng ký tự của các dòng là banner cảnh báo (trùng chữ `alerts` hoặc mang dấu hiệu lỗi)."""
+    folded_alerts = [_fold(a) for a in alerts if a.strip()]
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for line in text.split("\n"):
+        f = _fold(line)
+        if f.strip() and (_ALERT_LINE_RE.search(f) or any(fa in f for fa in folded_alerts)):
+            spans.append((pos, pos + len(line)))
+        pos += len(line) + 1
+    return spans
+
+
+def _first_clean(rx: re.Pattern[str], text: str, spans: list[tuple[int, int]]) -> re.Match[str] | None:
+    """Kết quả khớp đầu tiên mà KHÔNG nằm trên dòng banner cảnh báo."""
+    for m in rx.finditer(text):
+        if not any(a <= m.start() < b or a <= m.start(1) < b for a, b in spans):
+            return m
+    return None
+
+
+def _extract_wallet(memory: dict[str, Any], text: str, alerts: list[str], step: int) -> None:
+    # Chỉ đọc khi trang có Khay ví / Thẻ ví; bỏ mọi kết quả nằm trên dòng banner cảnh báo.
     folded = _fold(text)
     if "khay ví" not in folded and "thẻ ví" not in folded:
         return
-    m = _RECEIVER_RE.search(text)
+    spans = _alert_spans(text, alerts)
+    m = _first_clean(_RECEIVER_RE, text, spans)
     if m:
         value = m.group(1)
         if value.endswith("Copy"):  # innerText dính chữ nút "Copy" ngay sau mã tài khoản
@@ -184,7 +206,7 @@ def _extract_wallet(memory: dict[str, Any], text: str, step: int) -> None:
         exact = text[m.start(): m.start(1) + len(value)].strip()
         _put_verified(memory, "receiver", value, durability="durable",
                       channel="dom_text", step=step, exact_text=exact)
-    m = next((mm for mm in (rx.search(text) for rx in _AMOUNT_RES) if mm), None)
+    m = _first_clean(_AMOUNT_RE, text, spans)
     if m:
         value = m.group(1).strip()
         exact = text[m.start(): m.start(1) + len(value)].strip()
@@ -265,6 +287,10 @@ def _form_controls(refs: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
             or r.get("tag") in ("input", "select", "textarea")]
 
 
+def _fp(r: Mapping[str, Any]) -> str:
+    return str(r.get("fingerprint") or f"{r.get('role', '')}|{r.get('name', '')}|{r.get('region', '')}")
+
+
 def _track_form_status(
     memory: dict[str, Any],
     refs: list[Mapping[str, Any]],
@@ -272,32 +298,56 @@ def _track_form_status(
     events: Mapping[str, bool],
     step: int,
 ) -> None:
+    """Nhóm D: hạ `form_status` khi có LỖI MỚI trên biểu mẫu; nâng lại khi đã điền lại các ô bị báo lỗi.
+
+    Banner cũ và cờ `aria-invalid` cũ vẫn nằm trên trang tới lần bấm gửi kế tiếp (trang chỉ kiểm lại khi
+    submit), nên chỉ tính là lỗi khi chúng MỚI xuất hiện — giống cách runtime bật `alert_appeared`.
+    """
     controls = _form_controls(refs)
-    invalid = any(bool(r.get("aria_invalid")) and str(r.get("aria_invalid")).lower() != "false" for r in controls)
-    # Alert ở phòng không có biểu mẫu (vd. nhập sai ổ khóa) không được làm bẩn trạng thái form.
-    alert_on_form = bool(events.get("alert_appeared") or alerts) and bool(controls)
-    form_err = bool(events.get("form_rebuilt") or invalid or alert_on_form)
+    invalid_fps = sorted({_fp(r) for r in controls
+                          if r.get("aria_invalid") and str(r.get("aria_invalid")).lower() != "false"})
     vf = memory["verified_facts"]
+    cur = vf.get("form_status") if isinstance(vf.get("form_status"), dict) else None
+    known_invalid = set((cur or {}).get("invalid_fps") or [])
+    alert_sig = sorted({_fold(a).strip() for a in alerts if a.strip()})
+    new_alert_text = bool(alert_sig) and (cur is None or cur.get("alert_sig") != alert_sig)
+    new_invalid = bool(set(invalid_fps) - known_invalid)
+
+    # Alert ở phòng không có biểu mẫu (vd. nhập sai ổ khóa) không được làm bẩn trạng thái form.
+    form_err = bool(controls) and bool(
+        events.get("form_rebuilt") or events.get("alert_appeared") or new_invalid or new_alert_text
+    )
+
+    def _stamp_sigs() -> None:
+        vf["form_status"]["alert_sig"] = alert_sig
+        vf["form_status"]["invalid_fps"] = sorted(known_invalid | set(invalid_fps))
 
     if form_err:
         _put_verified(memory, "form_status", "needs_refill", durability="ephemeral",
                       channel="state_transition", step=step, status="needs_reverify")
-        vf["form_status"]["controls_to_refill"] = max(1, len(controls))
+        _stamp_sigs()
+        # Các ô cần điền lại: ô đang báo aria-invalid (nếu trang chỉ ra), nếu không thì ít nhất 1 ô.
+        vf["form_status"]["refill_targets"] = invalid_fps
         memory["_form_dirty"] = True
         return
 
-    cur = vf.get("form_status")
-    if not (isinstance(cur, dict) and cur.get("status") == "needs_reverify"):
+    if not (cur is not None and cur.get("status") == "needs_reverify"):
         return
-    # Đã điền lại đủ? Đếm số điều khiển KHÁC NHAU được điền thành công sau bước bị hạ cấp.
     since = int((cur.get("evidence") or {}).get("step") or 0)
+    if step <= since:
+        return
     refilled = {
-        str(a.get("fingerprint") or a.get("name") or "")
+        str(a.get("fingerprint") or "")
         for a in memory.get("tried_actions_log") or []
         if isinstance(a, Mapping) and a.get("ok") and int(a.get("step") or 0) > since
         and str(a.get("action_type") or a.get("type") or "").lower() in _FILL_TYPES
     }
-    if len(refilled) >= int(cur.get("controls_to_refill") or 1):
+    targets = set(cur.get("refill_targets") or [])
+    refilled_enough = targets <= refilled if targets else bool(refilled)
+    # Hoặc biểu mẫu hiện lại sạch hẳn: có ô nhập, không banner, không ô aria-invalid.
+    clean_form = bool(controls) and not alert_sig and not invalid_fps
+    if clean_form or refilled_enough:
         _put_verified(memory, "form_status", "refilled", durability="ephemeral",
                       channel="state_transition", step=step, status="verified_active")
+        _stamp_sigs()  # banner / aria-invalid cũ còn đó không làm hạ lại
         memory["_form_dirty"] = False
