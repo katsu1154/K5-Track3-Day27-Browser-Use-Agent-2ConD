@@ -123,9 +123,12 @@ def update_memory(
 
 # --------------------------------------------------------------------------- helpers
 
-_RECEIVER_RE = re.compile(r"(?i:tài khoản nhận cọc)[^:\n]*:?\s*(TK-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
-# CHỈ nhãn chính thức "Mức cọc quy định" của Khay ví — banner lỗi kiểu "mức cọc trên 200.000 đ" không phải nguồn.
+_RECEIVER_RE = re.compile(r"(?i:tài khoản nhận cọc)[^:\n]*:?\s*([A-Z]{2,}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
+_RECEIVER_FALLBACK_RE = re.compile(r"(?i:tài khoản)[^:\n]*:?\s*([A-Z]{2,}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
+_RECEIVER_CODE_RE = re.compile(r"\b(TK-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b")
+# CHỈ nhãn chính thức trong Khay ví — banner lỗi kiểu "mức cọc trên 200.000 đ" bị loại ở _alert_spans và không khớp.
 _AMOUNT_RE = re.compile(r"(?i:mức cọc quy định)\s*:?\s*(\d[\d.,]*\s*(?i:đ|vnđ|vnd)?)")
+_AMOUNT_FALLBACK_RE = re.compile(r"(?i:(?:mức|tiền|số tiền|khoản)\s+cọc(?:\s+quy định)?)\s*:?\s*(\d[\d.,]*\s*(?i:đ|vnđ|vnd)?)")
 # Dòng mang dấu hiệu cảnh báo/lỗi: không bao giờ trích dữ kiện bền từ đây.
 _ALERT_LINE_RE = re.compile(r"cảnh báo|⚠|lỗi|từ chối|chưa hợp lệ|không hợp lệ|yêu cầu")
 _SHELF_RE = re.compile(r"(?i:ngăn kệ số)\s*:?\s*(\d+)")
@@ -193,12 +196,12 @@ def _first_clean(rx: re.Pattern[str], text: str, spans: list[tuple[int, int]]) -
 
 
 def _extract_wallet(memory: dict[str, Any], text: str, alerts: list[str], step: int) -> None:
-    # Chỉ đọc khi trang có Khay ví / Thẻ ví; bỏ mọi kết quả nằm trên dòng banner cảnh báo.
+    # Chỉ đọc khi trang có Khay ví / Thẻ ví / Mã ví; bỏ mọi kết quả nằm trên dòng banner cảnh báo.
     folded = _fold(text)
-    if "khay ví" not in folded and "thẻ ví" not in folded:
+    if "khay ví" not in folded and "thẻ ví" not in folded and "mã ví" not in folded:
         return
     spans = _alert_spans(text, alerts)
-    m = _first_clean(_RECEIVER_RE, text, spans)
+    m = _first_clean(_RECEIVER_RE, text, spans) or _first_clean(_RECEIVER_FALLBACK_RE, text, spans) or _first_clean(_RECEIVER_CODE_RE, text, spans)
     if m:
         value = m.group(1)
         if value.endswith("Copy"):  # innerText dính chữ nút "Copy" ngay sau mã tài khoản
@@ -206,7 +209,7 @@ def _extract_wallet(memory: dict[str, Any], text: str, alerts: list[str], step: 
         exact = text[m.start(): m.start(1) + len(value)].strip()
         _put_verified(memory, "receiver", value, durability="durable",
                       channel="dom_text", step=step, exact_text=exact)
-    m = _first_clean(_AMOUNT_RE, text, spans)
+    m = _first_clean(_AMOUNT_RE, text, spans) or _first_clean(_AMOUNT_FALLBACK_RE, text, spans)
     if m:
         value = m.group(1).strip()
         exact = text[m.start(): m.start(1) + len(value)].strip()
@@ -302,8 +305,15 @@ def _track_stamp(
     if len(combo) == 3:
         memory["_last_wheels"] = combo
     # Runner có thể sang phòng ngay khi ổ khóa mở (không có bước quan sát "đã mở"): rời phòng với tổ hợp
-    # bánh số khớp đúng một mã đã xem + số ngăn kệ đã xác thực là bằng chứng ổ khóa đã mở bằng mã đó.
-    if not unlocked and (events or {}).get("room_changed") and not _is_active_fact(memory, "artifact_stamp"):
+    # bánh số khớp đúng một mã đã xem + bằng chứng đã mở phòng/mở chốt là bằng chứng ổ khóa đã mở bằng mã đó.
+    prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+    has_unlock_transition = bool(prog.get("rooms_completed")) or any(
+        isinstance(a, Mapping)
+        and a.get("ok")
+        and re.search(r"mở chốt|mở khóa|unlock", _fold(str(a.get("name") or "")))
+        for a in (memory.get("tried_actions_log") or [])
+    )
+    if not unlocked and (events or {}).get("room_changed") and has_unlock_transition and not _is_active_fact(memory, "artifact_stamp"):
         st = _stamp_for_combo(memory, str(memory.get("_last_wheels") or ""))
         if st:
             _put_verified(memory, "artifact_stamp", st, durability="durable",

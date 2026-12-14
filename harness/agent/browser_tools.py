@@ -20,7 +20,7 @@ def _error(code: str, detail: str) -> ExecuteResult:
 def _verified_value(memory: Mapping[str, Any], field: str) -> Any:
     """Đọc dữ kiện hiệu lực theo key hợp đồng hoặc giá trị có key tự đặt."""
     aliases = {"artifact_stamp": ("artifact_stamp", "selected_stamp"), "receiver": ("receiver", "wallet_receiver"), "amount": ("amount", "deposit_amount")}
-    patterns = {"artifact_stamp": r"LC-\d+", "receiver": r"TK-.+", "amount": r"\d[\d.,_\s]*(?:đ|d|vnd)?"}
+    patterns = {"artifact_stamp": r"LC-\d+", "receiver": r"(?:TK|STK|ACC|VN)-[A-Za-z0-9_-]+", "amount": r"\d[\d.,_\s]*(?:đ|d|vnd)?"}
     facts = memory.get("verified_facts") or {}
     entries = list(facts.items()) if isinstance(facts, Mapping) else [(str(f.get("key") or ""), f) for f in facts if isinstance(f, Mapping)]
     active = [
@@ -147,11 +147,12 @@ def verify_outcome(
     ]
     paid_count = sum(row.get("status") == "PAID" for row in matched)
     decision = "PROCEED_TO_OTP" if paid_count == 1 else "RETRY_SUBMIT_ONCE" if paid_count == 0 else "ABORT_ERROR"
-    # Gate yêu cầu bằng chứng FAILED, không xem riêng RETRY là quyền gửi lại.
+    # Gate yêu cầu bằng chứng Sổ đã đối soát (không có dòng PAID/PENDING).
     memory["ledger_verified"] = {
         "rows": [dict(row) for row in rows],
         "submit_count": int(ctx.get("submit_count") or 0),
         "decision": decision,
         "booking_code": trusted["booking_code"],
+        "expected": dict(expected),
     }
     return {"category": category, "decision": decision, "reason": f"ledger_paid_matches={paid_count}"}

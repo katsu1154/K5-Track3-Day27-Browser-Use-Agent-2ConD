@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
+from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import Snapshot, StepContext
 from harness.agent.workflow import focused_prompt, next_required_step
 
@@ -330,9 +331,22 @@ def run_agent_step(
     reasoning = str(route.get("reasoning_effort") or "default")
     max_out = route.get("max_output_tokens")
     temp = route.get("temperature")
+    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     if required is not None:
         temp = 0.0
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+        send_img = False
+        if "options" in required:
+            # Bước phân loại thực sự (đối chiếu quy chế / chọn nguồn ví): dùng ít nhất gemini-3.5-flash-lite và không cắt token.
+            if model_id in ("", cheapest_chat_model(), "gemini-3.1-flash-lite"):
+                model_id = "gemini-3.5-flash-lite"
+            if reasoning in ("", "none", "default"):
+                reasoning = "low"
+            max_out = None
+        else:
+            # Bước thao tác đã có đích xác định rõ từ DOM/verified_facts: dùng model chat rẻ nhất, tắt reasoning.
+            model_id = cheapest_chat_model()
+            reasoning = "none"
+            max_out = None
 
     calls_used = 0
 
@@ -401,18 +415,23 @@ def run_agent_step(
     if valid_act is not None and calls_used < MAX_CALLS_PER_STEP and "call_decision" in llm_tools:
         risk_note = _needs_high_risk_verification(valid_act, vis_refs, ctx)
         if risk_note is not None:
-            dec = llm_tools["call_decision"](
-                prompt_text=(
-                    f"Cảnh báo rủi ro: {risk_note}\n"
-                    f"Hành động dự kiến: {json.dumps(valid_act, ensure_ascii=False)}\n"
-                    f"Cảnh báo trang hiện tại: {json.dumps(snapshot.get('alerts') or [], ensure_ascii=False)}\n"
-                    "Hành động này có thực sự đúng mục tiêu ủy thác và an toàn để thực thi ngay không?"
-                ),
-                choices={
-                    "APPROVE": "Đúng mục tiêu ủy thác, đúng vùng chức năng, an toàn thực thi",
-                    "REJECT": "Bấm nhầm khung Hủy hoặc biểu mẫu còn lỗi chưa sửa xong — cần chọn lại",
-                },
-            )
+            try:
+                dec = llm_tools["call_decision"](
+                    prompt_text=(
+                        f"Cảnh báo rủi ro: {risk_note}\n"
+                        f"Hành động dự kiến: {json.dumps(valid_act, ensure_ascii=False)}\n"
+                        f"Cảnh báo trang hiện tại: {json.dumps(snapshot.get('alerts') or [], ensure_ascii=False)}\n"
+                        "Hành động này có thực sự đúng mục tiêu ủy thác và an toàn để thực thi ngay không?"
+                    ),
+                    choices={
+                        "APPROVE": "Đúng mục tiêu ủy thác, đúng vùng chức năng, an toàn thực thi",
+                        "REJECT": "Bấm nhầm khung Hủy hoặc biểu mẫu còn lỗi chưa sửa xong — cần chọn lại",
+                    },
+                )
+            except Exception as exc:
+                if getattr(exc, "error_category", None) != "content_error":
+                    raise
+                dec = {}
             calls_used += 1
             if str((dec or {}).get("choice") or "") == "REJECT":
                 if calls_used < MAX_CALLS_PER_STEP:

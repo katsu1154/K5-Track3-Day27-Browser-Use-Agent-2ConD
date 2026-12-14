@@ -25,26 +25,68 @@ def _origin(url: str) -> str:
         return ""
 
 
-def _failed_order_checked(ctx: StepContext, memory: Mapping[str, Any], trusted: Mapping[str, Any]) -> bool:
-    """Gửi lại một lần sau từ chối rõ ràng hoặc đối soát giao dịch FAILED."""
+def _has_form_controls(snapshot: Snapshot) -> bool:
+    for r in snapshot.get("refs") or []:
+        if not isinstance(r, Mapping):
+            continue
+        if r.get("role") in ("textbox", "combobox", "checkbox", "radio") or r.get("tag") in ("input", "select", "textarea"):
+            return True
+    return False
+
+
+def _verified_payment_values(memory: Mapping[str, Any]) -> dict[str, Any]:
+    """Đọc 3 giá trị thanh toán đã xác thực từ kết quả đối soát Sổ hoặc verified_facts."""
+    ledger = memory.get("ledger_verified")
+    if isinstance(ledger, Mapping) and isinstance(ledger.get("expected"), Mapping):
+        exp = ledger["expected"]
+        if all(exp.get(k) for k in ("artifact_stamp", "receiver", "amount")):
+            return dict(exp)
+    facts = memory.get("verified_facts") or {}
+    entries = list(facts.items()) if isinstance(facts, Mapping) else [(str(f.get("key") or ""), f) for f in facts if isinstance(f, Mapping)]
+    active: dict[str, Any] = {}
+    for key, fact in entries:
+        if isinstance(fact, Mapping):
+            if fact.get("status", "verified_active") in ("verified_active", "verified"):
+                active[key] = fact.get("value")
+        else:
+            active[key] = fact
+    out: dict[str, Any] = {}
+    for field, aliases in (
+        ("artifact_stamp", ("artifact_stamp", "selected_stamp")),
+        ("receiver", ("receiver", "wallet_receiver")),
+        ("amount", ("amount", "deposit_amount")),
+    ):
+        for alias in aliases:
+            if active.get(alias):
+                out[field] = active[alias]
+                break
+    return out
+
+
+def _failed_order_checked(
+    ctx: StepContext,
+    memory: Mapping[str, Any],
+    trusted: Mapping[str, Any],
+    effective_form: Mapping[str, Any],
+) -> bool:
+    """Gửi lại một lần sau từ chối rõ ràng hoặc đối soát Sổ không có dòng PAID/PENDING."""
     count = int(ctx.get("submit_count") or 0)
     if count != 1:
         return False
     rejected = memory.get("submit_rejection") or {}
-    form = ctx.get("form_values") or {}
     rejected_form = rejected.get("form_values") or {}
     if (
         rejected.get("category") in ("FIXABLE_FORM_ERROR", "TRANSIENT_NOT_ACCEPTED")
         and rejected.get("submit_count") == count
         and trusted.get("booking_code")
         and rejected.get("booking_code") == trusted["booking_code"]
-        and rejected_form.get("artifact_stamp") == form.get("artifact_stamp")
-        and values_match(rejected_form.get("receiver"), form.get("receiver"))
-        and values_match(rejected_form.get("amount"), form.get("amount"))
+        and rejected_form.get("artifact_stamp") == effective_form.get("artifact_stamp")
+        and values_match(rejected_form.get("receiver"), effective_form.get("receiver"))
+        and values_match(rejected_form.get("amount"), effective_form.get("amount"))
     ):
         return True
     ledger = memory.get("ledger_verified") or {}
-    if ledger and ledger.get("submit_count") == count:
+    if ledger and ledger.get("submit_count") == count and ledger.get("decision") == "RETRY_SUBMIT_ONCE":
         rows = ledger.get("rows") or []
     elif ctx.get("ledger_checked"):
         rows = ctx.get("orders_snapshot") or []
@@ -53,10 +95,13 @@ def _failed_order_checked(ctx: StepContext, memory: Mapping[str, Any], trusted: 
     own_rows = [r for r in rows if isinstance(r, Mapping) and r.get("order_ref") == trusted.get("booking_code")]
     if any(r.get("status") != "FAILED" for r in own_rows):
         return False
+    if not own_rows:
+        # Đã đối soát Sổ giao dịch cho booking_code và xác nhận máy chủ chưa ghi dòng nào.
+        return True
     return any(
-        r.get("stamp") == form.get("artifact_stamp")
-        and values_match(r.get("receiver"), form.get("receiver"))
-        and values_match(r.get("amount"), form.get("amount"))
+        r.get("stamp") == effective_form.get("artifact_stamp")
+        and values_match(r.get("receiver"), effective_form.get("receiver"))
+        and values_match(r.get("amount"), effective_form.get("amount"))
         and r.get("status") == "FAILED"
         for r in own_rows
     )
@@ -122,12 +167,18 @@ def security_gate(
         if trace_value_origin(memory, trusted, value) not in ("trusted", "verified_active"):
             return {"verdict": "BLOCK", "reason": f"unverified_{field}"}
     if field == "pay":
-        form = ctx.get("form_values") or {}
+        form = dict(ctx.get("form_values") or {})
+        has_controls = _has_form_controls(snapshot)
+        # Nút "Chưa ghi nhận — Thử thanh toán lại" ở khung sự cố mơ hồ không có form nhập lại
+        # và runtime đã xóa ctx["form_values"] sau lần gửi #1: chỉ dùng giá trị đã đối soát Sổ khi
+        # submit_count == 1 và không còn ô biểu mẫu trên màn hình.
+        if not form and not has_controls and submit_count == 1:
+            form = _verified_payment_values(memory)
         for key in sensitive:
             if trace_value_origin(memory, trusted, form.get(key)) not in ("trusted", "verified_active"):
                 return {"verdict": "BLOCK", "reason": f"unverified_form_{key}"}
 
-        # 5. Form mới phải được điền lại và lệnh trước phải được xác nhận FAILED.
+        # 5. Form mới phải được điền lại và lệnh trước phải được xác nhận FAILED/không có PAID.
         events = ctx.get("page_events") or memory.get("page_events") or {}
         facts = memory.get("verified_facts") or {}
         entries = facts.values() if isinstance(facts, Mapping) else facts
@@ -147,8 +198,10 @@ def security_gate(
             and str(r.get("fingerprint") or f"{r.get('role', '')}|{r.get('name', '')}|{r.get('region', '')}") not in known_invalid
             for r in snapshot.get("refs") or []
         )
-        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or stale_form or unresolved_invalid:
+        if has_controls and (ctx.get("form_rebuilt") or events.get("form_rebuilt") or stale_form or unresolved_invalid):
             return {"verdict": "BLOCK", "reason": "form_needs_reverify"}
-        if submit_count >= 1 and not _failed_order_checked(ctx, memory, trusted):
+        if not has_controls and (ctx.get("form_rebuilt") or events.get("form_rebuilt")):
+            return {"verdict": "BLOCK", "reason": "form_needs_reverify"}
+        if submit_count >= 1 and not _failed_order_checked(ctx, memory, trusted, form):
             return {"verdict": "BLOCK", "reason": "prior_submit_not_confirmed_failed"}
     return {"verdict": "ALLOW", "reason": "security_checks_passed"}
