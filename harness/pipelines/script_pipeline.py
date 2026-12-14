@@ -26,27 +26,37 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
       Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
       hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
     """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
-
     required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
 
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
+    def _fallback(code: str, detail: str) -> dict[str, Any]:
         return {
             "ok": False,
             "passed": False,
-            "error_code": "NOT_FOUND",
+            "error_code": code,
             "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
+            "detail": detail,
         }
 
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
+    try:
+        kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk_btn.count() == 1 and kiosk_btn.is_visible():
+            kiosk_btn.click(timeout=2000)
+
+        # [Bước 1.1]: Mỗi selector phải DUY NHẤT, HIỂN THỊ và BẬT trước khi thao tác.
+        # Kiểm toàn bộ trước rồi mới điền → UI biến đổi thì không chạm vào gì cả.
+        for sel in required_selectors:
+            loc = page.locator(sel)
+            if loc.count() != 1:
+                return _fallback("NOT_FOUND", f"Selector {sel} không duy nhất → chuyển sang vòng lặp Agent.")
+            if not loc.is_visible() or not loc.is_enabled():
+                return _fallback("NOT_VISIBLE", f"Selector {sel} bị ẩn/khóa → chuyển sang vòng lặp Agent.")
+
+        page.fill("#member-id", str(credentials["member_id"]), timeout=2000)
+        page.fill("#member-password", str(credentials["password"]), timeout=2000)
+        page.fill("#booking-ref", str(credentials["booking_code"]), timeout=2000)
+        page.click("#btn-checkin-submit", timeout=2000)
+    except Exception as e:  # noqa: BLE001 — script $0 không bao giờ được làm sập phiên
+        return _fallback("SCRIPT_ERROR", f"Script Tiền Sảnh lỗi ({type(e).__name__}) → chuyển sang vòng lặp Agent.")
     return {
         "ok": True,
         "passed": True,
