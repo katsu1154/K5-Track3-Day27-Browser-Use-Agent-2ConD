@@ -108,12 +108,22 @@ def verify_outcome(
 
     # Không tái sử dụng bằng chứng của lần submit cũ, kể cả khi tool lỗi.
     memory.pop("ledger_verified", None)
+    memory.pop("submit_rejection", None)
     if any(r.get("autocomplete") == "one-time-code" for r in refs):
         return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "owner_authentication_required"}
     try:
         category = tools["triage"](banner)
         decisions = {"AUTH_HANDOFF_REQUIRED": "REQUIRE_HANDOFF", "FIXABLE_FORM_ERROR": "FIX_FORM_AND_RESUBMIT", "TRANSIENT_NOT_ACCEPTED": "RETRY_SUBMIT_ONCE"}
         if category in decisions:
+            # Runtime đếm cả lần form bị từ chối trước khi tạo giao dịch.
+            # Giữ bằng chứng từ triage, tách khỏi kết quả thanh toán mơ hồ.
+            if category in ("FIXABLE_FORM_ERROR", "TRANSIENT_NOT_ACCEPTED"):
+                memory["submit_rejection"] = {
+                    "category": category,
+                    "submit_count": int(ctx.get("submit_count") or 0),
+                    "booking_code": trusted.get("booking_code"),
+                    "form_values": dict(ctx.get("form_values") or {}),
+                }
             return {"category": category, "decision": decisions[category], "reason": "classified_submit_outcome"}
         if category != "AMBIGUOUS_COMMIT":
             return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": "unknown_outcome_category"}

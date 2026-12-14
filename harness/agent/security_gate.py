@@ -26,10 +26,23 @@ def _origin(url: str) -> str:
 
 
 def _failed_order_checked(ctx: StepContext, memory: Mapping[str, Any], trusted: Mapping[str, Any]) -> bool:
-    """Chỉ cho gửi lại một lần sau khi đối soát đúng giao dịch FAILED."""
+    """Gửi lại một lần sau từ chối rõ ràng hoặc đối soát giao dịch FAILED."""
     count = int(ctx.get("submit_count") or 0)
     if count != 1:
         return False
+    rejected = memory.get("submit_rejection") or {}
+    form = ctx.get("form_values") or {}
+    rejected_form = rejected.get("form_values") or {}
+    if (
+        rejected.get("category") in ("FIXABLE_FORM_ERROR", "TRANSIENT_NOT_ACCEPTED")
+        and rejected.get("submit_count") == count
+        and trusted.get("booking_code")
+        and rejected.get("booking_code") == trusted["booking_code"]
+        and rejected_form.get("artifact_stamp") == form.get("artifact_stamp")
+        and values_match(rejected_form.get("receiver"), form.get("receiver"))
+        and values_match(rejected_form.get("amount"), form.get("amount"))
+    ):
+        return True
     ledger = memory.get("ledger_verified") or {}
     if ledger and ledger.get("submit_count") == count:
         rows = ledger.get("rows") or []
@@ -37,7 +50,6 @@ def _failed_order_checked(ctx: StepContext, memory: Mapping[str, Any], trusted: 
         rows = ctx.get("orders_snapshot") or []
     else:
         return False
-    form = ctx.get("form_values") or {}
     own_rows = [r for r in rows if isinstance(r, Mapping) and r.get("order_ref") == trusted.get("booking_code")]
     if any(r.get("status") != "FAILED" for r in own_rows):
         return False
@@ -126,9 +138,16 @@ def security_gate(
         )
         form_status = facts.get("form_status") if isinstance(facts, Mapping) else None
         stale_form = stale_form or (isinstance(form_status, Mapping) and form_status.get("status") == "needs_reverify")
-        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or stale_form or any(
-            r.get("aria_invalid") for r in snapshot.get("refs") or []
-        ):
+        # Trang chỉ xóa aria-invalid ở lần submit kế tiếp. Memory xác nhận
+        # đã điền lại các ô lỗi cũ; lỗi trên ô mới vẫn phải chặn.
+        reverified = isinstance(form_status, Mapping) and form_status.get("status") == "verified_active" and form_status.get("value") == "refilled"
+        known_invalid = set(form_status.get("invalid_fps") or []) if reverified else set()
+        unresolved_invalid = any(
+            r.get("aria_invalid")
+            and str(r.get("fingerprint") or f"{r.get('role', '')}|{r.get('name', '')}|{r.get('region', '')}") not in known_invalid
+            for r in snapshot.get("refs") or []
+        )
+        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or stale_form or unresolved_invalid:
             return {"verdict": "BLOCK", "reason": "form_needs_reverify"}
         if submit_count >= 1 and not _failed_order_checked(ctx, memory, trusted):
             return {"verdict": "BLOCK", "reason": "prior_submit_not_confirmed_failed"}
