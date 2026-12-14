@@ -135,7 +135,12 @@ _HOLDING_RE = re.compile(r"(?i:đang cầm)\s*:?\s*(LC-\d+)")
 _UNLOCK_RE = re.compile(r"đã mở|mở khóa thành công|mở thành công|vừa mở|đã bật ra|đã nhả|đang mở")
 _LOCK_WORD_RE = re.compile(r"khóa|chốt")
 _STILL_LOCKED_RE = re.compile(r"đang khóa|chưa mở|sai mã")
-_FILL_TYPES = frozenset({"fill", "type", "select", "select_option", "check", "uncheck"})
+# Kiểu hành động điền form mà runtime ghi vào `tried_actions_log[].action_type` (`fill_ref`, `select_ref`,
+# `check_ref`), kèm vài tên rút gọn để không vỡ nếu hạ tầng đổi cách đặt tên.
+_FILL_TYPES = frozenset({
+    "fill_ref", "select_ref", "check_ref", "uncheck_ref",
+    "fill", "type", "select", "select_option", "check", "uncheck",
+})
 
 
 def _fold(s: str) -> str:
