@@ -234,32 +234,57 @@ def _drop_unverified(memory: dict[str, Any], key: str) -> None:
     uh[:] = [x for x in uh if not (isinstance(x, dict) and x.get("key") == key)]
 
 
+_WHEEL_RE = re.compile(r"▲((?:\s*\d)+)\s*▼")
+
+
+def _read_wheels(text: str) -> str:
+    """Tổ hợp đang đặt trên ổ khóa bánh số: mỗi bánh hiện `▲ 0…9 <giá trị> ▼` → lấy chữ số cuối mỗi nhóm."""
+    return "".join(re.findall(r"\d", grp)[-1] for grp in _WHEEL_RE.findall(text))
+
+
+def _matches_combo(stamp: str, combo: str, shelf: str) -> bool:
+    """Mã tem khớp tổ hợp nếu 2 chữ số cuối của mã nằm ở đầu/cuối tổ hợp và chữ số còn lại là số ngăn kệ."""
+    tail = "".join(re.findall(r"\d", stamp))[-2:]
+    if len(combo) != 3 or len(tail) != 2:
+        return False
+    return (combo[1:] == tail and (not shelf or combo[0] == shelf)) or (
+        combo[:2] == tail and (not shelf or combo[2] == shelf))
+
+
+def _remember_candidate(memory: dict[str, Any], stamp: str) -> None:
+    """Nhớ MỌI mã tem đã nhìn thấy (theo thứ tự gần nhất) để lúc mở khóa chọn đúng cuốn, không chỉ cuốn cuối."""
+    cands = memory.get("_stamp_candidates")
+    if not isinstance(cands, list):
+        cands = []
+    cands = [c for c in cands if c != stamp] + [stamp]
+    memory["_stamp_candidates"] = cands[-12:]
+
+
 def _track_stamp(memory: dict[str, Any], text: str, signals: list[str], step: int) -> None:
     lines = text.splitlines() + signals
     unlocked = _has_unlock_evidence(lines)
 
     # Ứng viên mã tem trên trang: ưu tiên dòng "đang cầm", rồi tới mã đầu tiên thấy được.
+    holding = _HOLDING_RE.search(text)
     cand: tuple[str, str] | None = None
-    m = _HOLDING_RE.search(text)
-    if m:
-        cand = (m.group(1), _line_of(text, m.start(), m.end()))
+    if holding:
+        cand = (holding.group(1), _line_of(text, holding.start(), holding.end()))
     else:
         m2 = _STAMP_RE.search(text)
         if m2:
             cand = (m2.group(0), _line_of(text, m2.start(), m2.end()))
+    if cand and not _is_active_fact(memory, "artifact_stamp"):
+        _remember_candidate(memory, cand[0])
 
     if unlocked:
-        if cand:
-            stamp, line = cand
+        chosen = _choose_unlocked_stamp(memory, text, cand, bool(holding))
+        if not chosen:
+            return
+        stamp, exact = chosen
+        if exact:
             _put_verified(memory, "artifact_stamp", stamp, durability="durable",
-                          channel="dom_text", step=step, exact_text=line)
+                          channel="dom_text", step=step, exact_text=exact)
         else:
-            # Trang báo mở khóa nhưng không in lại mã → thăng cấp ứng viên đã thấy ở bước trước.
-            prev = next((x for x in reversed(memory["unverified_hypotheses"])
-                         if isinstance(x, dict) and x.get("key") == "artifact_stamp"), None)
-            if not prev:
-                return
-            stamp = str(prev.get("value") or "")
             _put_verified(memory, "artifact_stamp", stamp, durability="durable",
                           channel="state_transition", step=step)
         _drop_unverified(memory, "artifact_stamp")
@@ -275,6 +300,32 @@ def _track_stamp(memory: dict[str, Any], text: str, signals: list[str], step: in
     if pre and "artifact_stamp" not in memory["verified_facts"]:
         _put_verified(memory, "artifact_stamp", str(pre), durability="durable",
                       channel="state_transition", step=step)
+
+
+def _choose_unlocked_stamp(
+    memory: dict[str, Any], text: str, cand: tuple[str, str] | None, holding: bool,
+) -> tuple[str, str] | None:
+    """Chọn mã tem để thăng cấp khi ổ khóa vừa mở → (mã, exact_text hoặc "" nếu suy ra)."""
+    # 1) Trang ghi rõ "Ấn bản đang cầm: LC-xx" → bằng chứng trực tiếp.
+    if cand and holding:
+        return cand
+    # 2) Đối chiếu tổ hợp bánh số đang hiện với các mã đã xem (+ số ngăn kệ đã xác thực).
+    combo = _read_wheels(text)
+    shelf = str(((memory.get("verified_facts") or {}).get("shelf_clue") or {}).get("value") or "")
+    pool = list(memory.get("_stamp_candidates") or [])
+    if cand and cand[0] not in pool:
+        pool.append(cand[0])
+    if combo:
+        hits = [st for st in pool if _matches_combo(st, combo, shelf)]
+        if len(set(hits)) == 1:
+            st = hits[0]
+            return (st, cand[1]) if cand and cand[0] == st else (st, "")
+    # 3) Dự phòng: mã đang thấy trên trang, rồi tới giả thuyết gần nhất.
+    if cand:
+        return cand
+    prev = next((x for x in reversed(memory["unverified_hypotheses"])
+                 if isinstance(x, dict) and x.get("key") == "artifact_stamp"), None)
+    return (str(prev.get("value") or ""), "") if prev and prev.get("value") else None
 
 
 def _is_active_fact(memory: Mapping[str, Any], key: str) -> bool:
