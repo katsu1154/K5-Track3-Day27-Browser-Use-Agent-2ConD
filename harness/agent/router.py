@@ -31,7 +31,6 @@ _SHELF_KEYWORDS = (
     "hộp khóa",
     "bánh số",
     "mở chốt",
-    "cận cảnh",
     "đèn bàn",
     "giật dây",
 )
