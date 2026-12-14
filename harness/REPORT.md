@@ -11,10 +11,13 @@
 
 ## 1. Các lựa chọn kiến trúc của đội
 
-### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
+### Quan sát, kịch bản Tiền Sảnh và bộ nhớ — `pipelines/script_pipeline.py`, `agent/perception.py`, `agent/memory.py`
 
-- **Quyết định:** Tách bạch hoàn toàn tầng quan sát DOM/WAI-ARIA (`observe_page` chờ `wait_dom_settled`, kiểm `busy`/`pending_fetch` và loại bỏ 100% phần tử `opacity < 0.05`) khỏi tầng chưng cất Bộ nhớ 3 ngăn thuần Python (`update_memory`). Mã tem `LC-xx` mới nhìn thấy chỉ lưu vào `unverified_hypotheses` và chỉ thăng cấp lên `verified_facts` (`durability="durable"`) sau khi có bằng chứng mở khóa đồng; khi `alert_appeared` hoặc `form_rebuilt` bật, chỉ hạ trạng thái biểu mẫu (`ephemeral`) sang `needs_reverify` mà giữ nguyên dữ kiện bền xuyên phòng.
-- **Đánh đổi:** Tốn thêm vài chục mili-giây chờ khoảng lặng DOM ở mỗi bước quan sát, đổi lại loại bỏ triệt để lỗi đọc sớm khi `aria-busy="true"` và ngăn chặn hoàn toàn việc điền mã tem chưa mở khóa hoặc mất dữ kiện Khay ví khi form bị dựng lại.
+- **Quyết định:**
+  - *Pipeline (`script_pipeline.py`):* giữ kịch bản `$0` gọn nhẹ với selector cứng và kiểm tra toàn bộ điều kiện duy nhất / hiển thị / bật (`count == 1`, `is_visible`, `is_enabled`) trước khi điền; gặp giao diện biến đổi lập tức trả `fallback_to_agent=True` thay vì dò `get_by_label`.
+  - *Perception (`perception.py`):* chờ `wait_dom_settled` và chụp lại tối đa 3 lần nếu DOM vẫn còn `aria-busy` hoặc `pending_fetch > 0`, đồng thời lọc 100% phần tử ẩn `opacity < 0.05` ngay từ tầng quan sát.
+  - *Memory (`memory.py`):* chỉ trích tài khoản nhận cọc / mức cọc khi trang đang mở Khay ví (tránh dính chữ `"mức cọc"` trong banner lỗi); mã tem `LC-xx` chỉ thăng cấp từ `unverified_hypotheses` lên `verified_facts` (`durability="durable"`) khi có bằng chứng mở khóa; cảnh báo `alert` chỉ hạ `form_status` (`ephemeral`) sang `needs_reverify` khi trang thực sự có ô biểu mẫu, đồng thời giữ nguyên toàn bộ dữ kiện bền xuyên phòng.
+- **Đánh đổi:** Chấp nhận nhường quyền sang Agent ở Tiền Sảnh khi UI đổi (tránh rủi ro điền sai ở đề ẩn) và tốn thêm vài chục mili-giây chờ khoảng lặng DOM, đổi lại đạt độ tin cậy cao (chạy `public_case_1` trong `0,2–0,7s`), không dính nút bẫy tàng hình và ngăn chặn hoàn toàn việc nâng cấp sớm mã tem hoặc làm bẩn trạng thái biểu mẫu do alert ngoài form.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
