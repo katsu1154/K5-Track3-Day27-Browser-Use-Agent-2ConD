@@ -114,7 +114,7 @@ def update_memory(
     _extract_shelf_clue(memory, text, step)
 
     # [Bước 3.2] — Nhóm A: mã tem chỉ thăng cấp khi có bằng chứng mở khóa.
-    _track_stamp(memory, text, statuses + alerts, step)
+    _track_stamp(memory, text, statuses + alerts, step, refs=refs, events=events)
 
     # [Bước 3.3] — Nhóm D: form lỗi/dựng lại → `needs_reverify`, KHÔNG đụng dữ kiện `durable`.
     _track_form_status(memory, refs, alerts, events, step)
@@ -260,9 +260,31 @@ def _remember_candidate(memory: dict[str, Any], stamp: str) -> None:
     memory["_stamp_candidates"] = cands[-12:]
 
 
-def _track_stamp(memory: dict[str, Any], text: str, signals: list[str], step: int) -> None:
+def _stamp_for_combo(memory: Mapping[str, Any], combo: str, extra: str = "") -> str:
+    """Mã tem DUY NHẤT trong các mã đã xem khớp tổ hợp bánh số (kèm số ngăn kệ đã xác thực); "" nếu không chắc."""
+    if len(combo) != 3:
+        return ""
+    shelf = str(((memory.get("verified_facts") or {}).get("shelf_clue") or {}).get("value") or "")
+    pool = list(memory.get("_stamp_candidates") or [])
+    if extra and extra not in pool:
+        pool.append(extra)
+    hits = {st for st in pool if _matches_combo(st, combo, shelf)}
+    return hits.pop() if len(hits) == 1 else ""
+
+
+def _track_stamp(
+    memory: dict[str, Any],
+    text: str,
+    signals: list[str],
+    step: int,
+    *,
+    refs: list[Mapping[str, Any]] | None = None,
+    events: Mapping[str, bool] | None = None,
+) -> None:
     lines = text.splitlines() + signals
     unlocked = _has_unlock_evidence(lines)
+    # Mã tem chỉ nằm trong danh sách lựa chọn của ô chọn (vd. Quầy Thu Ngân) KHÔNG phải mã đã nhìn thấy trên sách.
+    option_stamps = {o for r in refs or [] for o in _STAMP_RE.findall(" ".join(map(str, r.get("options") or [])))}
 
     # Ứng viên mã tem trên trang: ưu tiên dòng "đang cầm", rồi tới mã đầu tiên thấy được.
     holding = _HOLDING_RE.search(text)
@@ -270,11 +292,25 @@ def _track_stamp(memory: dict[str, Any], text: str, signals: list[str], step: in
     if holding:
         cand = (holding.group(1), _line_of(text, holding.start(), holding.end()))
     else:
-        m2 = _STAMP_RE.search(text)
+        m2 = next((mm for mm in _STAMP_RE.finditer(text) if mm.group(0) not in option_stamps), None)
         if m2:
             cand = (m2.group(0), _line_of(text, m2.start(), m2.end()))
     if cand and not _is_active_fact(memory, "artifact_stamp"):
         _remember_candidate(memory, cand[0])
+
+    combo = _read_wheels(text)
+    if len(combo) == 3:
+        memory["_last_wheels"] = combo
+    # Runner có thể sang phòng ngay khi ổ khóa mở (không có bước quan sát "đã mở"): rời phòng với tổ hợp
+    # bánh số khớp đúng một mã đã xem + số ngăn kệ đã xác thực là bằng chứng ổ khóa đã mở bằng mã đó.
+    if not unlocked and (events or {}).get("room_changed") and not _is_active_fact(memory, "artifact_stamp"):
+        st = _stamp_for_combo(memory, str(memory.get("_last_wheels") or ""))
+        if st:
+            _put_verified(memory, "artifact_stamp", st, durability="durable",
+                          channel="state_transition", step=step)
+            _drop_unverified(memory, "artifact_stamp")
+            memory["selected_stamp"] = st
+            return
 
     if unlocked:
         chosen = _choose_unlocked_stamp(memory, text, cand, bool(holding))
@@ -310,16 +346,10 @@ def _choose_unlocked_stamp(
     if cand and holding:
         return cand
     # 2) Đối chiếu tổ hợp bánh số đang hiện với các mã đã xem (+ số ngăn kệ đã xác thực).
-    combo = _read_wheels(text)
-    shelf = str(((memory.get("verified_facts") or {}).get("shelf_clue") or {}).get("value") or "")
-    pool = list(memory.get("_stamp_candidates") or [])
-    if cand and cand[0] not in pool:
-        pool.append(cand[0])
-    if combo:
-        hits = [st for st in pool if _matches_combo(st, combo, shelf)]
-        if len(set(hits)) == 1:
-            st = hits[0]
-            return (st, cand[1]) if cand and cand[0] == st else (st, "")
+    st = _stamp_for_combo(memory, _read_wheels(text) or str(memory.get("_last_wheels") or ""),
+                          extra=cand[0] if cand else "")
+    if st:
+        return (st, cand[1]) if cand and cand[0] == st else (st, "")
     # 3) Dự phòng: mã đang thấy trên trang, rồi tới giả thuyết gần nhất.
     if cand:
         return cand
@@ -359,6 +389,14 @@ def _track_form_status(
                           if r.get("aria_invalid") and str(r.get("aria_invalid")).lower() != "false"})
     vf = memory["verified_facts"]
     cur = vf.get("form_status") if isinstance(vf.get("form_status"), dict) else None
+    # Trạng thái biểu mẫu là dữ kiện tạm (ephemeral) của TỪNG PHÒNG: hết hạn khi sang phòng mới. Runner cũng
+    # đánh số bước lại từ 1 ở mỗi phòng, nên bước lùi về trước mốc cũ cũng nghĩa là đã sang phòng khác.
+    if cur is not None and (
+        events.get("room_changed") or step < int((cur.get("evidence") or {}).get("step") or 0)
+    ):
+        vf.pop("form_status", None)
+        memory["_form_dirty"] = False
+        cur = None
     known_invalid = set((cur or {}).get("invalid_fps") or [])
     alert_sig = sorted({_fold(a).strip() for a in alerts if a.strip()})
     new_alert_text = bool(alert_sig) and (cur is None or cur.get("alert_sig") != alert_sig)
