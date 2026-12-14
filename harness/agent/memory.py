@@ -132,7 +132,7 @@ _SHELF_RE = re.compile(r"(?i:ngăn kệ số)\s*:?\s*(\d+)")
 _STAMP_RE = re.compile(r"\bLC-\d+\b")
 _HOLDING_RE = re.compile(r"(?i:đang cầm)\s*:?\s*(LC-\d+)")
 # Bằng chứng mở khóa: một dòng có nhắc tới khóa/chốt và có dấu hiệu "đã mở" / "mở ... thành công".
-_UNLOCK_RE = re.compile(r"đã mở|mở khóa thành công|mở thành công|vừa mở|đã bật ra")
+_UNLOCK_RE = re.compile(r"đã mở|mở khóa thành công|mở thành công|vừa mở|đã bật ra|đã nhả|đang mở")
 _LOCK_WORD_RE = re.compile(r"khóa|chốt")
 _STILL_LOCKED_RE = re.compile(r"đang khóa|chưa mở|sai mã")
 _FILL_TYPES = frozenset({"fill", "type", "select", "select_option", "check", "uncheck"})
@@ -269,7 +269,9 @@ def _track_form_status(
 ) -> None:
     controls = _form_controls(refs)
     invalid = any(bool(r.get("aria_invalid")) and str(r.get("aria_invalid")).lower() != "false" for r in controls)
-    form_err = bool(events.get("alert_appeared") or events.get("form_rebuilt") or alerts or invalid)
+    # Alert ở phòng không có biểu mẫu (vd. nhập sai ổ khóa) không được làm bẩn trạng thái form.
+    alert_on_form = bool(events.get("alert_appeared") or alerts) and bool(controls)
+    form_err = bool(events.get("form_rebuilt") or invalid or alert_on_form)
     vf = memory["verified_facts"]
 
     if form_err:
