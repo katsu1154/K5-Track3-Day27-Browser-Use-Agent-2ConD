@@ -8,6 +8,16 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
+# Số lần chờ-rồi-chụp lại tối đa khi DOM vẫn còn `aria-busy` / fetch đang chờ
+SETTLE_ATTEMPTS = 3
+
+
+def _opacity(it: Any) -> float:
+    """Opacity hiệu dụng của phần tử; giá trị hỏng coi như hiển thị (1.0)."""
+    try:
+        return float(it.get("opacity", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
@@ -34,15 +44,19 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    # [Bước 2.1]: Chờ DOM lặng + hết aria-busy + hết fetch; nếu bản chụp vẫn bận thì chờ & chụp lại.
+    raw: dict[str, Any] = {}
+    for _attempt in range(SETTLE_ATTEMPTS):
+        wait_dom_settled(page)
+        raw = collect_raw(page, snap_id)
+        if not raw.get("busy") and int(raw.get("pending_fetch") or 0) == 0:
+            break
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+    for it in raw.get("items") or []:
+        # [Bước 2.2]: Lọc bỏ 100% phần tử tàng hình (nút bẫy `opacity: 0`).
+        if _opacity(it) < INVISIBLE_OPACITY:
+            continue
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
