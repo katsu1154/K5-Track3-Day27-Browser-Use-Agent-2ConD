@@ -81,10 +81,34 @@ def _detect_context_id(snapshot: Snapshot, refs: list[RefItem], ctx: StepContext
     if any(r.get("role") == "checkbox" for r in refs) or int(ctx.get("submit_count") or 0) > 0:
         return "CHECKOUT_OTP"
 
+    # Door labels name the next room, not the task in the current room.
+    task_refs = [
+        r for r in refs
+        if r.get("role") != "link"
+        and not str(r.get("name") or "").strip().casefold().startswith(
+            ("cửa ", "cánh cửa ", "door ")
+        )
+    ]
+    task_corpus = " ".join(
+        f"{r.get('name') or ''} {r.get('region') or ''}" for r in task_refs
+    ).casefold()
+    for context_id, keywords in (
+        ("CHECKOUT_OTP", _CHECKOUT_KEYWORDS),
+        ("POLICY_CLASSIFY", _POLICY_KEYWORDS),
+        ("SHELF_LOCK", _SHELF_KEYWORDS),
+        ("CHECKIN", _CHECKIN_KEYWORDS),
+    ):
+        if any(kw in task_corpus for kw in keywords):
+            return context_id
+
+    if sum(1 for r in task_refs if r.get("role") == "combobox") >= 2 or _has_duplicate_buttons(task_refs):
+        return "POLICY_CLASSIFY"
+
+    # Text is only a fallback when control labels do not identify the task.
     parts: list[str] = [str(snapshot.get("text") or "")]
     parts.extend(str(a) for a in (snapshot.get("alerts") or []))
     parts.extend(str(s) for s in (snapshot.get("statuses") or []))
-    for r in refs:
+    for r in task_refs:
         parts.append(str(r.get("name") or ""))
         parts.append(str(r.get("region") or ""))
     corpus = " ".join(parts).casefold()
@@ -128,13 +152,16 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     last_err = str(ctx.get("last_error_code") or "")
     light_model = cheapest_chat_model()
 
+    # Reasoning counts toward output tokens. Use catalog defaults on
+    # reasoning routes to leave enough room for the action JSON.
+
     # 1. Kệ nhiều ảnh: tách riêng kênh thị giác sang gemini-decision-1, giữ model chat nhẹ.
     if use_visual:
         escalate_vis = failures >= 2 or upgrade_requested
         return {
             "model": "gemini-3.5-flash-lite" if escalate_vis else light_model,
             "reasoning_effort": "low" if escalate_vis else "none",
-            "max_output_tokens": 700 if escalate_vis else 500,
+            "max_output_tokens": None if escalate_vis else 800,
             "temperature": None,
             "send_image": True,
             "use_visual_decision": True,
@@ -148,7 +175,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-4-hydrogen",
             "reasoning_effort": "medium",
-            "max_output_tokens": 1000,
+            "max_output_tokens": None,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -163,7 +190,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "medium",
-            "max_output_tokens": 900,
+            "max_output_tokens": None,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -178,7 +205,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.5-flash-lite",
             "reasoning_effort": effort,
-            "max_output_tokens": 800,
+            "max_output_tokens": None,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -191,7 +218,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.5-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 700,
+            "max_output_tokens": None,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -204,7 +231,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 600,
+            "max_output_tokens": None,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -217,7 +244,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     return {
         "model": light_model,
         "reasoning_effort": "none",
-        "max_output_tokens": 500,
+        "max_output_tokens": 800,
         "temperature": None,
         "send_image": False,
         "use_visual_decision": False,

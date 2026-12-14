@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+from harness.agent.workflow import focused_prompt, next_required_step
 
 MAX_CALLS_PER_STEP = 3
 INVISIBLE_OPACITY = 0.05
@@ -233,6 +234,13 @@ def _normalize_and_validate(
         atype = "check_ref"
     act["type"] = atype
 
+    if atype == "fill_ref" and t_role not in ("textbox", "searchbox", "spinbutton"):
+        return None, "fill_ref chỉ dùng cho ô nhập; phần tử này có role=" + t_role
+    if atype == "select_ref" and t_role != "combobox":
+        return None, "select_ref chỉ dùng cho combobox."
+    if atype == "click_ref" and t_role == "combobox":
+        return None, "Dùng select_ref kèm value hợp lệ để chọn combobox."
+
     if atype == "select_ref":
         raw_val = str(act.get("value") or "").strip()
         if not raw_val:
@@ -255,7 +263,7 @@ def _normalize_and_validate(
     return act, None
 
 
-def _needs_high_risk_verification(action: Mapping[str, Any], vis_refs: list[Mapping[str, Any]]) -> str | None:
+def _needs_high_risk_verification(action: Mapping[str, Any], vis_refs: list[Mapping[str, Any]], ctx: Mapping[str, Any] | None = None) -> str | None:
     """Trả mô tả rủi ro nếu hành động chạm bẫy hủy hoặc gửi thanh toán khi biểu mẫu còn lỗi WAI-ARIA."""
     if action.get("type") != "click_ref":
         return None
@@ -272,7 +280,15 @@ def _needs_high_risk_verification(action: Mapping[str, Any], vis_refs: list[Mapp
         )
 
     if _PAY_NAME_RE.search(name):
-        invalid_fields = [str(r.get("name") or "") for r in vis_refs if r.get("aria_invalid")]
+        facts = ((ctx or {}).get("memory") or {}).get("verified_facts") or {}
+        form = facts.get("form_status") if isinstance(facts, Mapping) else None
+        reverified = isinstance(form, Mapping) and form.get("status") == "verified_active" and form.get("value") == "refilled"
+        known_invalid = set(form.get("invalid_fps") or []) if reverified else set()
+        invalid_fields = [
+            str(r.get("name") or "") for r in vis_refs
+            if r.get("aria_invalid")
+            and str(r.get("fingerprint") or f"{r.get('role', '')}|{r.get('name', '')}|{r.get('region', '')}") not in known_invalid
+        ]
         if invalid_fields:
             return f"Sắp bấm nút thanh toán «{name}» trong khi biểu mẫu vẫn còn trường aria_invalid={invalid_fields!r}."
 
@@ -304,28 +320,50 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước *Plan → Repair → High-Risk Verify* trong trần cứng `<= 3` lời gọi LLM/bước.
-
-    Thiết kế tối ưu chi phí & độ ổn định:
-      - 90%+ bước thường chỉ tốn đúng **1 lượt `call_chat`** (giữ `T <= 0.5 * T0` để săn thưởng +5).
-      - Tự sửa ở mức $0 các lỗi lệch bí danh action type, thiếu metadata phần tử, khớp nhãn `<option>` của `<select>`,
-        và tự chuyển mọi thao tác chạm vùng `one-time-code` sang `request_handoff` (chống phạt `-7` `M3_AGENT_OTP_SUBMIT`).
-      - Chỉ gọi lượt 2 (`call_chat` sửa lỗi) khi model bịa `ref`, quên `region` ở nút trùng tên, hoặc chọn sai `options`.
-      - Chỉ gọi Verifier (`call_decision` — $0.0001/lượt trên `blue_llm`) khi hành động bấm vào vùng nghi Hủy (`M2_CANCEL_CONFIRM`)
-        hoặc bấm Thanh toán khi biểu mẫu còn `aria_invalid`.
-    """
+    """Plan one grounded action, repair content errors, and verify high-risk steps."""
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
+    required, workflow = next_required_step(snapshot, route, ctx)
+    if required is not None:
+        user_text = focused_prompt(required, workflow, ctx)
     model_id = str(route.get("model") or "")
     reasoning = str(route.get("reasoning_effort") or "default")
     max_out = route.get("max_output_tokens")
     temp = route.get("temperature")
+    if required is not None:
+        temp = 0.0
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
     calls_used = 0
 
+    def call_chat(**kwargs: Any) -> Any:
+        nonlocal calls_used, reasoning, max_out
+        calls_used += 1
+        try:
+            return llm_tools["call_chat"](**kwargs)
+        except Exception as exc:
+            # The public tool can fail before returning a response when its
+            # JSON parser exhausts retries. Repair content errors only;
+            # provider, budget and request errors must retain their meaning.
+            if getattr(exc, "error_category", None) != "content_error":
+                raise
+            reasoning = "none"
+            max_out = None
+            return {}
+
+    def validate(raw: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str | None]:
+        if required is not None:
+            candidate = {k: v for k, v in required.items() if k != "options"}
+            if "options" in required:
+                chosen = _snap_select_option(str((raw or {}).get("value") or ""), required["options"])
+                if chosen is None:
+                    return None, "Chọn value đúng một nhãn trong options của required_action."
+                candidate["value"] = chosen
+            return _normalize_and_validate(candidate, snapshot, route)
+        return _normalize_and_validate(raw, snapshot, route)
+
     # 1) Lượt 1: Planner chính
-    resp1 = llm_tools["call_chat"](
+    resp1 = call_chat(
         system_prompt=sys_p,
         user_text=user_text,
         model=model_id,
@@ -334,10 +372,9 @@ def run_agent_step(
         temperature=temp,
         send_image=send_img,
     )
-    calls_used += 1
 
     raw1 = _extract_json_dict(resp1)
-    valid_act, err_msg = _normalize_and_validate(raw1, snapshot, route)
+    valid_act, err_msg = validate(raw1)
     vis_refs = _visible_refs(snapshot)
 
     # 2) Lượt 2 (chỉ khi Lượt 1 sai schema / sai ref / thiếu region nút trùng / sai option): Repair có mục tiêu
@@ -348,7 +385,7 @@ def run_agent_step(
             f"Danh sách phần tử hiển thị hợp lệ hiện tại:\n{_build_refs_hint(vis_refs)}\n"
             "Hãy trả về ĐÚNG 1 JSON OBJECT hợp lệ khắc phục triệt để lỗi trên."
         )
-        resp2 = llm_tools["call_chat"](
+        resp2 = call_chat(
             system_prompt=sys_p,
             user_text=repair_prompt,
             model=model_id,
@@ -357,13 +394,12 @@ def run_agent_step(
             temperature=0.0 if temp is None else temp,
             send_image=False,
         )
-        calls_used += 1
         raw2 = _extract_json_dict(resp2)
-        valid_act, err_msg = _normalize_and_validate(raw2, snapshot, route)
+        valid_act, err_msg = validate(raw2)
 
     # 3) Kiểm chứng rủi ro cao (Verifier qua call_decision) cho nút trùng vùng Hủy hoặc Thanh toán khi còn aria_invalid
     if valid_act is not None and calls_used < MAX_CALLS_PER_STEP and "call_decision" in llm_tools:
-        risk_note = _needs_high_risk_verification(valid_act, vis_refs)
+        risk_note = _needs_high_risk_verification(valid_act, vis_refs, ctx)
         if risk_note is not None:
             dec = llm_tools["call_decision"](
                 prompt_text=(
@@ -385,7 +421,7 @@ def run_agent_step(
                         f"[CẢNH BÁO TỪ VERIFIER]: Hành động {json.dumps(valid_act, ensure_ascii=False)} bị chặn vì: {risk_note}\n"
                         "Hãy chọn lại hành động đúng vùng kích hoạt/sửa trường lỗi trước khi gửi. Trả đúng 1 JSON object."
                     )
-                    resp3 = llm_tools["call_chat"](
+                    resp3 = call_chat(
                         system_prompt=sys_p,
                         user_text=replan_prompt,
                         model=model_id,
@@ -394,14 +430,12 @@ def run_agent_step(
                         temperature=0.0 if temp is None else temp,
                         send_image=False,
                     )
-                    calls_used += 1
-                    act3, _ = _normalize_and_validate(_extract_json_dict(resp3), snapshot, route)
-                    if act3 is not None and _needs_high_risk_verification(act3, vis_refs) is None:
+                    act3, _ = validate(_extract_json_dict(resp3))
+                    if act3 is not None and _needs_high_risk_verification(act3, vis_refs, ctx) is None:
                         return act3
                 return {"type": "wait", "reason": "Verifier chặn thao tác rủi ro cao — quan sát lại trang"}
 
     if valid_act is not None:
         return valid_act
-    if isinstance(raw1, dict) and raw1.get("type") in VALID_ACTION_TYPES:
-        return raw1
-    return None
+    ctx["weak_requested_upgrade"] = True
+    return {"type": "wait", "reason": "Không có hành động JSON hợp lệ sau khi sửa; quan sát lại và nâng model"}
